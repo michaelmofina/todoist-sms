@@ -75,33 +75,15 @@ app.post('/sms', async (req, res) => {
       
       if (tasks.length === 0) {
         let emptyMessage = 'No tasks found';
-        if (parsedResponse.filter === 'today') emptyMessage = 'No tasks due today';
-        if (parsedResponse.filter === 'tomorrow') emptyMessage = 'No tasks due tomorrow';
-        if (parsedResponse.filter === 'overdue') emptyMessage = 'No overdue tasks';
+        if (parsedResponse.filter === 'today') emptyMessage = "You're all clear for today! Nothing on your plate.";
+        if (parsedResponse.filter === 'tomorrow') emptyMessage = "Tomorrow's looking empty - no tasks scheduled yet.";
+        if (parsedResponse.filter === 'overdue') emptyMessage = "Great news - nothing overdue! You're all caught up.";
         
         twiml.message(emptyMessage);
       } else {
-        let taskMessage = `You have ${tasks.length} task${tasks.length !== 1 ? 's' : ''}:\n\n`;
-        
-        // Limit to 10 tasks to avoid SMS length limits
-        const tasksToShow = tasks.slice(0, 10);
-        
-        tasksToShow.forEach(task => {
-          taskMessage += `• ${task.content}`;
-          if (task.due && task.due.date) {
-            taskMessage += ` (${task.due.string || task.due.date})`;
-          }
-          if (task.priority > 1) {
-            taskMessage += ` [p${task.priority}]`;
-          }
-          taskMessage += '\n';
-        });
-        
-        if (tasks.length > 10) {
-          taskMessage += `\n...and ${tasks.length - 10} more`;
-        }
-        
-        twiml.message(taskMessage);
+        // Create conversational summary using Claude
+        const summary = await createConversationalSummary(tasks, parsedResponse.filter);
+        twiml.message(summary);
       }
     }
     
@@ -127,10 +109,13 @@ FOR CREATING TASKS:
 Return: {"action": "create", "tasks": [array of tasks]}
 
 Each task should have:
-- content (string): The task title/description
+- content (string): The task title/description - keep this SHORT (under 60 chars)
+- description (string, optional): Add a description ONLY if the task is complex and needs more context. Use this for tasks with multiple steps, specific requirements, or important details that won't fit in the title.
 - due_string (string, optional): Natural language due date like "tomorrow", "next Monday", "in 3 days", etc.
 - priority (number, optional): 1 (normal) to 4 (urgent)
-- labels (array of strings, optional): Any relevant labels
+- labels (array of strings, optional): Any relevant labels from the user's message
+
+IMPORTANT: ALL tasks must include "SMS" in the labels array (e.g., "labels": ["SMS"] or "labels": ["SMS", "urgent"])
 
 FOR READING TASKS:
 Return: {"action": "read", "filter": "filter string"}
@@ -149,10 +134,10 @@ Examples:
 
 Input: "I need to buy apples, avocados, tomatoes, and a new car and I need to do all that tomorrow"
 Output: {"action": "create", "tasks": [
-  {"content": "Buy apples", "due_string": "tomorrow"},
-  {"content": "Buy avocados", "due_string": "tomorrow"},
-  {"content": "Buy tomatoes", "due_string": "tomorrow"},
-  {"content": "Buy a new car", "due_string": "tomorrow"}
+  {"content": "Buy apples", "due_string": "tomorrow", "labels": ["SMS"]},
+  {"content": "Buy avocados", "due_string": "tomorrow", "labels": ["SMS"]},
+  {"content": "Buy tomatoes", "due_string": "tomorrow", "labels": ["SMS"]},
+  {"content": "Buy a new car", "due_string": "tomorrow", "labels": ["SMS"]}
 ]}
 
 Input: "What's due today?"
@@ -193,6 +178,74 @@ Return ONLY valid JSON, no explanation.`;
   // Parse JSON response
   const parsedResponse = JSON.parse(responseText);
   return parsedResponse;
+}
+
+// Function to create a conversational summary of tasks
+async function createConversationalSummary(tasks, filter) {
+  const systemPrompt = `You are a helpful personal assistant. Your job is to summarize a list of Todoist tasks in a warm, conversational, and helpful way.
+
+Guidelines:
+- Be friendly and natural, like a real assistant
+- Highlight the most important tasks (priority 4 = urgent/p4, priority 3 = high/p3)
+- Mention overdue tasks if present
+- Keep it concise but informative
+- End with a helpful question or offer (e.g., "Would you like me to list everything?" or "Should I help you tackle the urgent ones first?")
+- Use natural language, contractions, and a warm tone
+- Don't use bullet points or formal lists in your response
+- Reference specific task names naturally in your summary
+
+Priority levels:
+- p4 = urgent/most important
+- p3 = high priority
+- p2 = medium priority
+- p1 = normal priority
+
+Examples of good summaries:
+
+Example 1 (many tasks):
+"You've got 18 tasks due today! The most important one is 'Custom pages' which is marked urgent. You also have a few overdue items like 'Share my demo'. Would you like me to list all of them, or just focus on the urgent ones?"
+
+Example 2 (few tasks):
+"You have 3 tasks due tomorrow: call mom, buy groceries, and finish the report. Nothing too urgent, but the report is marked as high priority. Want me to remind you about these tomorrow morning?"
+
+Example 3 (no urgent tasks):
+"Good news - you've got 5 tasks due today, but nothing urgent. Most important is probably 'Review design mockups'. Looks manageable! Need any details?"
+
+Example 4 (overdue focus):
+"You have 4 overdue tasks that need attention. The urgent one is 'Submit expense report' from last week. Want me to help you prioritize what to tackle first?"`;
+
+  const taskList = tasks.map(task => {
+    let taskStr = `- "${task.content}"`;
+    if (task.priority > 1) taskStr += ` (p${task.priority})`;
+    if (task.due) {
+      const dueDate = new Date(task.due.date);
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      if (dueDate < today) taskStr += ' [OVERDUE]';
+    }
+    return taskStr;
+  }).join('\n');
+
+  const prompt = `I'm looking at tasks with filter: "${filter}"
+
+Here are the ${tasks.length} tasks:
+${taskList}
+
+Create a warm, conversational summary for the user. Be helpful and natural.`;
+
+  const message = await anthropic.messages.create({
+    model: 'claude-sonnet-4-20250514',
+    max_tokens: 300,
+    system: systemPrompt,
+    messages: [
+      {
+        role: 'user',
+        content: prompt
+      }
+    ]
+  });
+
+  return message.content[0].text;
 }
 
 // Function to get tasks from Todoist
@@ -282,6 +335,10 @@ async function createTodoistTasks(tasks) {
       const todoistTask = {
         content: task.content,
       };
+      
+      if (task.description) {
+        todoistTask.description = task.description;
+      }
       
       if (task.due_string) {
         todoistTask.due_string = task.due_string;
