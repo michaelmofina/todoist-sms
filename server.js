@@ -39,34 +39,71 @@ app.post('/sms', async (req, res) => {
     console.log(`Received message from ${fromNumber}: ${messageBody}`);
     
     // Parse the message with Claude
-    const tasks = await parseMessageWithClaude(messageBody);
+    const parsedResponse = await parseMessageWithClaude(messageBody);
     
-    // Create tasks in Todoist
-    const results = await createTodoistTasks(tasks);
-    
-    // Send confirmation back
-    const successCount = results.filter(r => r.success).length;
-    const failCount = results.filter(r => !r.success).length;
-    
-    let confirmationMessage = `✓ Created ${successCount} task${successCount !== 1 ? 's' : ''}`;
-    if (failCount > 0) {
-      confirmationMessage += ` (${failCount} failed)`;
-    }
-    
-    // Add brief details about what was created
-    const successfulTasks = results.filter(r => r.success);
-    if (successfulTasks.length > 0 && successfulTasks.length <= 5) {
-      confirmationMessage += '\n\n';
-      successfulTasks.forEach(task => {
-        confirmationMessage += `• ${task.title}`;
-        if (task.dueDate) {
-          confirmationMessage += ` (${task.dueDate})`;
+    if (parsedResponse.action === 'create') {
+      // Create tasks in Todoist
+      const results = await createTodoistTasks(parsedResponse.tasks);
+      
+      // Send confirmation back
+      const successCount = results.filter(r => r.success).length;
+      const failCount = results.filter(r => !r.success).length;
+      
+      let confirmationMessage = `✓ Created ${successCount} task${successCount !== 1 ? 's' : ''}`;
+      if (failCount > 0) {
+        confirmationMessage += ` (${failCount} failed)`;
+      }
+      
+      // Add brief details about what was created
+      const successfulTasks = results.filter(r => r.success);
+      if (successfulTasks.length > 0 && successfulTasks.length <= 5) {
+        confirmationMessage += '\n\n';
+        successfulTasks.forEach(task => {
+          confirmationMessage += `• ${task.title}`;
+          if (task.dueDate) {
+            confirmationMessage += ` (${task.dueDate})`;
+          }
+          confirmationMessage += '\n';
+        });
+      }
+      
+      twiml.message(confirmationMessage);
+      
+    } else if (parsedResponse.action === 'read') {
+      // Get tasks from Todoist
+      const tasks = await getTodoistTasks(parsedResponse.filter);
+      
+      if (tasks.length === 0) {
+        let emptyMessage = 'No tasks found';
+        if (parsedResponse.filter === 'today') emptyMessage = 'No tasks due today';
+        if (parsedResponse.filter === 'tomorrow') emptyMessage = 'No tasks due tomorrow';
+        if (parsedResponse.filter === 'overdue') emptyMessage = 'No overdue tasks';
+        
+        twiml.message(emptyMessage);
+      } else {
+        let taskMessage = `You have ${tasks.length} task${tasks.length !== 1 ? 's' : ''}:\n\n`;
+        
+        // Limit to 10 tasks to avoid SMS length limits
+        const tasksToShow = tasks.slice(0, 10);
+        
+        tasksToShow.forEach(task => {
+          taskMessage += `• ${task.content}`;
+          if (task.due && task.due.date) {
+            taskMessage += ` (${task.due.string || task.due.date})`;
+          }
+          if (task.priority > 1) {
+            taskMessage += ` [p${task.priority}]`;
+          }
+          taskMessage += '\n';
+        });
+        
+        if (tasks.length > 10) {
+          taskMessage += `\n...and ${tasks.length - 10} more`;
         }
-        confirmationMessage += '\n';
-      });
+        
+        twiml.message(taskMessage);
+      }
     }
-    
-    twiml.message(confirmationMessage);
     
   } catch (error) {
     console.error('Error processing message:', error);
@@ -78,46 +115,60 @@ app.post('/sms', async (req, res) => {
 
 // Function to parse message with Claude
 async function parseMessageWithClaude(messageText) {
-  const systemPrompt = `You are a task parser for Todoist. Your job is to extract individual tasks from a user's message.
+  const systemPrompt = `You are a task assistant for Todoist. You handle both creating tasks and retrieving existing tasks.
 
-Parse the message and return a JSON array of tasks. Each task should have:
+First, determine if the user wants to:
+1. CREATE tasks (adding new todos)
+2. READ tasks (viewing existing todos)
+
+Then respond with the appropriate JSON format:
+
+FOR CREATING TASKS:
+Return: {"action": "create", "tasks": [array of tasks]}
+
+Each task should have:
 - content (string): The task title/description
 - due_string (string, optional): Natural language due date like "tomorrow", "next Monday", "in 3 days", etc.
 - priority (number, optional): 1 (normal) to 4 (urgent)
 - labels (array of strings, optional): Any relevant labels
 
-Rules:
-1. Break compound messages into separate tasks (e.g., "buy apples, oranges, and milk" = 3 tasks)
-2. If a due date applies to multiple tasks, apply it to all of them
-3. Keep task titles concise but clear
-4. Don't add extra information that wasn't in the message
-5. If the message is a single task, return an array with one task
-6. Common patterns:
-   - Lists with "and": "buy X, Y, and Z" → 3 tasks
-   - Lists with commas: "do X, Y, Z" → 3 tasks
-   - Single task: "remind me to do X" → 1 task
+FOR READING TASKS:
+Return: {"action": "read", "filter": "filter string"}
+
+Filter options:
+- "today" - tasks due today
+- "tomorrow" - tasks due tomorrow
+- "overdue" - overdue tasks
+- "all" - all active tasks
+- "priority1" - p1 tasks only
+- "priority2" - p2 tasks only
+- "priority3" - p3 tasks only
+- "priority4" - p4 tasks only
 
 Examples:
 
 Input: "I need to buy apples, avocados, tomatoes, and a new car and I need to do all that tomorrow"
-Output: [
+Output: {"action": "create", "tasks": [
   {"content": "Buy apples", "due_string": "tomorrow"},
   {"content": "Buy avocados", "due_string": "tomorrow"},
   {"content": "Buy tomatoes", "due_string": "tomorrow"},
   {"content": "Buy a new car", "due_string": "tomorrow"}
-]
+]}
 
-Input: "Call mom next week"
-Output: [
-  {"content": "Call mom", "due_string": "next week"}
-]
+Input: "What's due today?"
+Output: {"action": "read", "filter": "today"}
 
-Input: "urgent: email client, schedule meeting, and finish report by friday"
-Output: [
-  {"content": "Email client", "due_string": "friday", "priority": 4},
-  {"content": "Schedule meeting", "due_string": "friday", "priority": 4},
-  {"content": "Finish report", "due_string": "friday", "priority": 4}
-]
+Input: "Show me my tasks"
+Output: {"action": "read", "filter": "all"}
+
+Input: "What do I need to do tomorrow?"
+Output: {"action": "read", "filter": "tomorrow"}
+
+Input: "What are my urgent tasks?"
+Output: {"action": "read", "filter": "priority4"}
+
+Input: "Show overdue tasks"
+Output: {"action": "read", "filter": "overdue"}
 
 Return ONLY valid JSON, no explanation.`;
 
@@ -137,8 +188,86 @@ Return ONLY valid JSON, no explanation.`;
   console.log('Claude response:', responseText);
   
   // Parse JSON response
-  const tasks = JSON.parse(responseText);
-  return tasks;
+  const parsedResponse = JSON.parse(responseText);
+  return parsedResponse;
+}
+
+// Function to get tasks from Todoist
+async function getTodoistTasks(filter) {
+  try {
+    const response = await axios.get(
+      'https://api.todoist.com/rest/v2/tasks',
+      {
+        headers: {
+          'Authorization': `Bearer ${TODOIST_API_TOKEN}`
+        }
+      }
+    );
+    
+    let tasks = response.data;
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    
+    const tomorrow = new Date(today);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    
+    // Filter tasks based on the filter parameter
+    switch(filter) {
+      case 'today':
+        tasks = tasks.filter(task => {
+          if (!task.due || !task.due.date) return false;
+          const dueDate = new Date(task.due.date);
+          dueDate.setHours(0, 0, 0, 0);
+          return dueDate.getTime() === today.getTime();
+        });
+        break;
+      
+      case 'tomorrow':
+        tasks = tasks.filter(task => {
+          if (!task.due || !task.due.date) return false;
+          const dueDate = new Date(task.due.date);
+          dueDate.setHours(0, 0, 0, 0);
+          return dueDate.getTime() === tomorrow.getTime();
+        });
+        break;
+      
+      case 'overdue':
+        tasks = tasks.filter(task => {
+          if (!task.due || !task.due.date) return false;
+          const dueDate = new Date(task.due.date);
+          dueDate.setHours(0, 0, 0, 0);
+          return dueDate.getTime() < today.getTime();
+        });
+        break;
+      
+      case 'priority1':
+        tasks = tasks.filter(task => task.priority === 1);
+        break;
+      
+      case 'priority2':
+        tasks = tasks.filter(task => task.priority === 2);
+        break;
+      
+      case 'priority3':
+        tasks = tasks.filter(task => task.priority === 3);
+        break;
+      
+      case 'priority4':
+        tasks = tasks.filter(task => task.priority === 4);
+        break;
+      
+      case 'all':
+      default:
+        // Return all tasks (already have them)
+        break;
+    }
+    
+    return tasks;
+    
+  } catch (error) {
+    console.error('Failed to get tasks:', error.response?.data || error.message);
+    throw error;
+  }
 }
 
 // Function to create tasks in Todoist
