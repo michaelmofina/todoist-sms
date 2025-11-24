@@ -81,9 +81,39 @@ app.post('/sms', async (req, res) => {
         
         twiml.message(emptyMessage);
       } else {
-        // Create conversational summary using Claude
-        const summary = await createConversationalSummary(tasks, parsedResponse.filter);
-        twiml.message(summary);
+        // Create conversational summary using Claude with timeout protection
+        try {
+          const summaryPromise = createConversationalSummary(tasks, parsedResponse.filter);
+          const timeoutPromise = new Promise((_, reject) => 
+            setTimeout(() => reject(new Error('Summary timeout')), 8000)
+          );
+          
+          const summary = await Promise.race([summaryPromise, timeoutPromise]);
+          twiml.message(summary);
+        } catch (summaryError) {
+          console.error('Summary generation failed, using fallback:', summaryError);
+          // Fallback to simple list if summary fails
+          let fallbackMessage = `You have ${tasks.length} task${tasks.length !== 1 ? 's' : ''}`;
+          if (parsedResponse.filter === 'today') fallbackMessage += ' due today';
+          if (parsedResponse.filter === 'tomorrow') fallbackMessage += ' due tomorrow';
+          if (parsedResponse.filter === 'overdue') fallbackMessage += ' overdue';
+          twiml.message(fallbackMessage);
+        }
+      }
+    } else if (parsedResponse.action === 'delete') {
+      // Delete tasks from Todoist
+      const result = await deleteTodoistTasks(parsedResponse.filter);
+      
+      if (result.success) {
+        if (result.count === 0) {
+          twiml.message("No tasks found to delete.");
+        } else if (result.count === result.total) {
+          twiml.message(`✓ Deleted ${result.count} task${result.count !== 1 ? 's' : ''}`);
+        } else {
+          twiml.message(`✓ Deleted ${result.count} of ${result.total} task${result.total !== 1 ? 's' : ''}`);
+        }
+      } else {
+        twiml.message("Sorry, I couldn't delete those tasks. Please try again.");
       }
     }
     
@@ -97,11 +127,12 @@ app.post('/sms', async (req, res) => {
 
 // Function to parse message with Claude
 async function parseMessageWithClaude(messageText) {
-  const systemPrompt = `You are a task assistant for Todoist. You handle both creating tasks and retrieving existing tasks.
+  const systemPrompt = `You are a task assistant for Todoist. You handle creating, retrieving, and deleting tasks.
 
 First, determine if the user wants to:
 1. CREATE tasks (adding new todos)
 2. READ tasks (viewing existing todos)
+3. DELETE tasks (removing or completing todos)
 
 Then respond with the appropriate JSON format:
 
@@ -130,6 +161,16 @@ Filter options:
 - "priority3" - p3 tasks only
 - "priority4" - p4 tasks only
 
+FOR DELETING TASKS:
+Return: {"action": "delete", "filter": "filter string"}
+
+Filter options:
+- "today" - delete today's tasks
+- "tomorrow" - delete tomorrow's tasks
+- "overdue" - delete overdue tasks
+- "sms" - delete all tasks with SMS label
+- "all" - delete all tasks (use with extreme caution)
+
 Examples:
 
 Input: "I need to buy apples, avocados, tomatoes, and a new car and I need to do all that tomorrow"
@@ -154,6 +195,18 @@ Output: {"action": "read", "filter": "priority4"}
 
 Input: "Show overdue tasks"
 Output: {"action": "read", "filter": "overdue"}
+
+Input: "Delete all SMS tasks"
+Output: {"action": "delete", "filter": "sms"}
+
+Input: "Remove tasks labelled SMS"
+Output: {"action": "delete", "filter": "sms"}
+
+Input: "Clear today's tasks"
+Output: {"action": "delete", "filter": "today"}
+
+Input: "Delete everything"
+Output: {"action": "delete", "filter": "all"}
 
 Return ONLY valid JSON, no explanation.`;
 
@@ -312,6 +365,10 @@ async function getTodoistTasks(filter) {
         tasks = tasks.filter(task => task.priority === 4);
         break;
       
+      case 'sms':
+        tasks = tasks.filter(task => task.labels && task.labels.includes('SMS'));
+        break;
+      
       case 'all':
       default:
         // Return all tasks (already have them)
@@ -323,6 +380,43 @@ async function getTodoistTasks(filter) {
   } catch (error) {
     console.error('Failed to get tasks:', error.response?.data || error.message);
     throw error;
+  }
+}
+
+// Function to delete tasks from Todoist
+async function deleteTodoistTasks(filter) {
+  try {
+    // First, get the tasks to delete
+    const tasks = await getTodoistTasks(filter);
+    
+    if (tasks.length === 0) {
+      return { count: 0, success: true };
+    }
+    
+    // Delete each task
+    let deletedCount = 0;
+    for (const task of tasks) {
+      try {
+        await axios.delete(
+          `https://api.todoist.com/rest/v2/tasks/${task.id}`,
+          {
+            headers: {
+              'Authorization': `Bearer ${TODOIST_API_TOKEN}`
+            }
+          }
+        );
+        deletedCount++;
+        console.log(`Deleted task: ${task.content}`);
+      } catch (error) {
+        console.error(`Failed to delete task "${task.content}":`, error.response?.data || error.message);
+      }
+    }
+    
+    return { count: deletedCount, success: true, total: tasks.length };
+    
+  } catch (error) {
+    console.error('Failed to delete tasks:', error.response?.data || error.message);
+    return { count: 0, success: false, error: error.message };
   }
 }
 
