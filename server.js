@@ -184,8 +184,11 @@ Return ONLY valid JSON, no explanation.`;
     ]
   });
   
-  const responseText = message.content[0].text;
+  let responseText = message.content[0].text;
   console.log('Claude response:', responseText);
+  
+  // Remove markdown code blocks if present
+  responseText = responseText.replace(/```json\s*/g, '').replace(/```\s*/g, '').trim();
   
   // Parse JSON response
   const parsedResponse = JSON.parse(responseText);
