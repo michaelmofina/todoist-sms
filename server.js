@@ -38,8 +38,11 @@ app.post('/sms', async (req, res) => {
     
     console.log(`Received message from ${fromNumber}: ${messageBody}`);
     
+    // Get user's projects for smart routing
+    const projects = await getTodoistProjects();
+    
     // Parse the message with Claude
-    const parsedResponse = await parseMessageWithClaude(messageBody);
+    const parsedResponse = await parseMessageWithClaude(messageBody, projects);
     
     if (parsedResponse.action === 'create') {
       // Create tasks in Todoist
@@ -126,7 +129,7 @@ app.post('/sms', async (req, res) => {
 });
 
 // Function to parse message with Claude
-async function parseMessageWithClaude(messageText) {
+async function parseMessageWithClaude(messageText, projects = []) {
   const systemPrompt = `You are a task assistant for Todoist. You handle creating, retrieving, and deleting tasks.
 
 First, determine if the user wants to:
@@ -142,6 +145,7 @@ Return: {"action": "create", "tasks": [array of tasks]}
 Each task should have:
 - content (string): The task title/description - keep this SHORT (under 60 chars)
 - description (string, optional): Add a description ONLY if the task is complex and needs more context. Use this for tasks with multiple steps, specific requirements, or important details that won't fit in the title.
+- project_id (string, optional): The ID of the project this task belongs to. Look at the available projects and intelligently match the task to the most appropriate project based on the task content and project name. If no good match is found, omit this field (task will go to inbox).
 - due_string (string, optional): Natural language due date like "tomorrow", "next Monday", "in 3 days", etc.
 - priority (number, optional): 1 (normal) to 4 (urgent)
 - labels (array of strings, optional): Any relevant labels from the user's message
@@ -210,10 +214,24 @@ Output: {"action": "delete", "filter": "all"}
 
 Return ONLY valid JSON, no explanation.`;
 
+  // Build projects context if available
+  let projectsContext = '';
+  if (projects && projects.length > 0) {
+    projectsContext = '\n\nAvailable projects:\n';
+    projects.forEach(project => {
+      projectsContext += `- "${project.name}" (id: "${project.id}")\n`;
+    });
+    projectsContext += '\nMatch tasks to projects based on keywords and context. For example:\n';
+    projectsContext += '- "Buy milk" → Groceries project (if it exists)\n';
+    projectsContext += '- "Write blog post" → Blog or Writing project (if it exists)\n';
+    projectsContext += '- "Call client" → Work or Client Management project (if it exists)\n';
+    projectsContext += '- If no clear match, omit project_id (will go to inbox)\n';
+  }
+
   const message = await anthropic.messages.create({
     model: 'claude-sonnet-4-20250514',
     max_tokens: 1024,
-    system: systemPrompt,
+    system: systemPrompt + projectsContext,
     messages: [
       {
         role: 'user',
@@ -299,6 +317,24 @@ Create a warm, conversational summary for the user. Be helpful and natural.`;
   });
 
   return message.content[0].text;
+}
+
+// Function to get all projects from Todoist
+async function getTodoistProjects() {
+  try {
+    const response = await axios.get(
+      'https://api.todoist.com/rest/v2/projects',
+      {
+        headers: {
+          'Authorization': `Bearer ${TODOIST_API_TOKEN}`
+        }
+      }
+    );
+    return response.data;
+  } catch (error) {
+    console.error('Failed to get projects:', error.response?.data || error.message);
+    return [];
+  }
 }
 
 // Function to get tasks from Todoist
@@ -432,6 +468,10 @@ async function createTodoistTasks(tasks) {
       
       if (task.description) {
         todoistTask.description = task.description;
+      }
+      
+      if (task.project_id) {
+        todoistTask.project_id = task.project_id;
       }
       
       if (task.due_string) {
