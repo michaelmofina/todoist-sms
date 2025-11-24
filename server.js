@@ -17,6 +17,10 @@ const anthropic = new Anthropic({
   apiKey: ANTHROPIC_API_KEY,
 });
 
+// Simple in-memory store for pending confirmations
+// In production, you'd want to use Redis or similar
+const pendingConfirmations = new Map();
+
 // Health check endpoint
 app.get('/', (req, res) => {
   res.send('Todoist SMS is running!');
@@ -38,13 +42,47 @@ app.post('/sms', async (req, res) => {
     
     console.log(`Received message from ${fromNumber}: ${messageBody}`);
     
+    // Check if there's a pending confirmation for this user
+    const pendingAction = pendingConfirmations.get(fromNumber);
+    
     // Get user's projects for smart routing
     const projects = await getTodoistProjects();
     
     // Parse the message with Claude
     const parsedResponse = await parseMessageWithClaude(messageBody, projects);
     
-    if (parsedResponse.action === 'create') {
+    // Handle confirmation responses
+    if (parsedResponse.action === 'confirm' && pendingAction) {
+      // User confirmed the deletion
+      const result = await deleteTodoistTasks(pendingAction.filter);
+      pendingConfirmations.delete(fromNumber);
+      
+      if (result.success) {
+        if (result.count === 0) {
+          twiml.message("No tasks found to delete.");
+        } else if (result.count === result.total) {
+          twiml.message(`✓ Deleted ${result.count} task${result.count !== 1 ? 's' : ''}`);
+        } else {
+          twiml.message(`✓ Deleted ${result.count} of ${result.total} task${result.total !== 1 ? 's' : ''}`);
+        }
+      } else {
+        twiml.message("Sorry, I couldn't delete those tasks. Please try again.");
+      }
+      
+    } else if (parsedResponse.action === 'cancel' && pendingAction) {
+      // User canceled the deletion
+      pendingConfirmations.delete(fromNumber);
+      twiml.message("No problem, I cancelled that. Your tasks are safe.");
+      
+    } else if (parsedResponse.action === 'confirm' && !pendingAction) {
+      // User said "yes" but there's nothing to confirm
+      twiml.message("I'm not sure what you're confirming. Can you clarify?");
+      
+    } else if (parsedResponse.action === 'cancel' && !pendingAction) {
+      // User said "no" but there's nothing to cancel
+      twiml.message("No problem! How can I help you?");
+      
+    } else if (parsedResponse.action === 'create') {
       // Create tasks in Todoist
       const results = await createTodoistTasks(parsedResponse.tasks);
       
@@ -103,20 +141,48 @@ app.post('/sms', async (req, res) => {
           twiml.message(fallbackMessage);
         }
       }
-    } else if (parsedResponse.action === 'delete') {
-      // Delete tasks from Todoist
-      const result = await deleteTodoistTasks(parsedResponse.filter);
+    } else if (parsedResponse.action === 'complete') {
+      // Complete tasks in Todoist
+      const result = await completeTodoistTasks(parsedResponse.filter);
       
       if (result.success) {
         if (result.count === 0) {
-          twiml.message("No tasks found to delete.");
+          twiml.message("No tasks found to complete.");
         } else if (result.count === result.total) {
-          twiml.message(`✓ Deleted ${result.count} task${result.count !== 1 ? 's' : ''}`);
+          twiml.message(`✓ Completed ${result.count} task${result.count !== 1 ? 's' : ''}! Nice work!`);
         } else {
-          twiml.message(`✓ Deleted ${result.count} of ${result.total} task${result.total !== 1 ? 's' : ''}`);
+          twiml.message(`✓ Completed ${result.count} of ${result.total} task${result.total !== 1 ? 's' : ''}`);
         }
       } else {
-        twiml.message("Sorry, I couldn't delete those tasks. Please try again.");
+        twiml.message("Sorry, I couldn't complete those tasks. Please try again.");
+      }
+      
+    } else if (parsedResponse.action === 'delete') {
+      // Store the pending deletion and ask for confirmation
+      const tasks = await getTodoistTasks(parsedResponse.filter);
+      
+      if (tasks.length === 0) {
+        twiml.message("No tasks found to delete.");
+      } else {
+        // Store the pending action
+        pendingConfirmations.set(fromNumber, {
+          action: 'delete',
+          filter: parsedResponse.filter,
+          timestamp: Date.now()
+        });
+        
+        // Set a timeout to auto-cancel after 2 minutes
+        setTimeout(() => {
+          if (pendingConfirmations.has(fromNumber)) {
+            pendingConfirmations.delete(fromNumber);
+          }
+        }, 120000); // 2 minutes
+        
+        let filterName = parsedResponse.filter;
+        if (filterName === 'sms') filterName = 'SMS labeled';
+        if (filterName === 'all') filterName = 'ALL';
+        
+        twiml.message(`⚠️ Are you sure you want to delete ${tasks.length} ${filterName} task${tasks.length !== 1 ? 's' : ''}? This can't be undone.\n\nReply "yes" to confirm or "no" to cancel.`);
       }
     }
     
@@ -130,12 +196,15 @@ app.post('/sms', async (req, res) => {
 
 // Function to parse message with Claude
 async function parseMessageWithClaude(messageText, projects = []) {
-  const systemPrompt = `You are a task assistant for Todoist. You handle creating, retrieving, and deleting tasks.
+  const systemPrompt = `You are a task assistant for Todoist. You handle creating, retrieving, completing, and deleting tasks.
 
 First, determine if the user wants to:
 1. CREATE tasks (adding new todos)
 2. READ tasks (viewing existing todos)
-3. DELETE tasks (removing or completing todos)
+3. COMPLETE tasks (marking tasks as done)
+4. DELETE tasks (removing tasks permanently)
+5. CONFIRM (confirming a previous delete action with "yes" or similar)
+6. CANCEL (canceling a previous delete action with "no" or similar)
 
 Then respond with the appropriate JSON format:
 
@@ -165,6 +234,16 @@ Filter options:
 - "priority3" - p3 tasks only
 - "priority4" - p4 tasks only
 
+FOR COMPLETING TASKS:
+Return: {"action": "complete", "filter": "filter string"}
+
+Filter options (same as read/delete):
+- "today" - complete today's tasks
+- "tomorrow" - complete tomorrow's tasks
+- "overdue" - complete overdue tasks
+- "sms" - complete all tasks with SMS label
+- "all" - complete all tasks
+
 FOR DELETING TASKS:
 Return: {"action": "delete", "filter": "filter string"}
 
@@ -174,6 +253,16 @@ Filter options:
 - "overdue" - delete overdue tasks
 - "sms" - delete all tasks with SMS label
 - "all" - delete all tasks (use with extreme caution)
+
+FOR CONFIRMING DELETE:
+Return: {"action": "confirm"}
+
+Use when user responds with affirmative answers like: "yes", "yeah", "yep", "confirm", "do it", "go ahead", etc.
+
+FOR CANCELING DELETE:
+Return: {"action": "cancel"}
+
+Use when user responds with negative answers like: "no", "nope", "cancel", "nevermind", "don't", etc.
 
 Examples:
 
@@ -188,17 +277,14 @@ Output: {"action": "create", "tasks": [
 Input: "What's due today?"
 Output: {"action": "read", "filter": "today"}
 
-Input: "Show me my tasks"
-Output: {"action": "read", "filter": "all"}
+Input: "Complete all my SMS tasks"
+Output: {"action": "complete", "filter": "sms"}
 
-Input: "What do I need to do tomorrow?"
-Output: {"action": "read", "filter": "tomorrow"}
+Input: "Mark today's tasks as done"
+Output: {"action": "complete", "filter": "today"}
 
-Input: "What are my urgent tasks?"
-Output: {"action": "read", "filter": "priority4"}
-
-Input: "Show overdue tasks"
-Output: {"action": "read", "filter": "overdue"}
+Input: "Finish the overdue tasks"
+Output: {"action": "complete", "filter": "overdue"}
 
 Input: "Delete all SMS tasks"
 Output: {"action": "delete", "filter": "sms"}
@@ -206,11 +292,17 @@ Output: {"action": "delete", "filter": "sms"}
 Input: "Remove tasks labelled SMS"
 Output: {"action": "delete", "filter": "sms"}
 
-Input: "Clear today's tasks"
-Output: {"action": "delete", "filter": "today"}
+Input: "yes"
+Output: {"action": "confirm"}
 
-Input: "Delete everything"
-Output: {"action": "delete", "filter": "all"}
+Input: "yeah go ahead"
+Output: {"action": "confirm"}
+
+Input: "no"
+Output: {"action": "cancel"}
+
+Input: "nevermind"
+Output: {"action": "cancel"}
 
 Return ONLY valid JSON, no explanation.`;
 
@@ -416,6 +508,44 @@ async function getTodoistTasks(filter) {
   } catch (error) {
     console.error('Failed to get tasks:', error.response?.data || error.message);
     throw error;
+  }
+}
+
+// Function to complete tasks in Todoist
+async function completeTodoistTasks(filter) {
+  try {
+    // First, get the tasks to complete
+    const tasks = await getTodoistTasks(filter);
+    
+    if (tasks.length === 0) {
+      return { count: 0, success: true };
+    }
+    
+    // Complete each task
+    let completedCount = 0;
+    for (const task of tasks) {
+      try {
+        await axios.post(
+          `https://api.todoist.com/rest/v2/tasks/${task.id}/close`,
+          {},
+          {
+            headers: {
+              'Authorization': `Bearer ${TODOIST_API_TOKEN}`
+            }
+          }
+        );
+        completedCount++;
+        console.log(`Completed task: ${task.content}`);
+      } catch (error) {
+        console.error(`Failed to complete task "${task.content}":`, error.response?.data || error.message);
+      }
+    }
+    
+    return { count: completedCount, success: true, total: tasks.length };
+    
+  } catch (error) {
+    console.error('Failed to complete tasks:', error.response?.data || error.message);
+    return { count: 0, success: false, error: error.message };
   }
 }
 
