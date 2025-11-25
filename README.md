@@ -15,7 +15,7 @@ Created by Michael Mofina at Doist.
 
 ## Quick Start
 
-See [SETUP_GUIDE_FOR_FRIENDS.md](SETUP_GUIDE_FOR_FRIENDS.md) for detailed setup instructions.
+See [setup-guide.md](setup-guide.md) for detailed setup instructions.
 
 ## Example Messages
 
