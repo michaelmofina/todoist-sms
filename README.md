@@ -15,7 +15,7 @@ Created by Michael Mofina at Doist.
 
 ## Quick Start
 
-See [setup-guide.md](setup-guide.md) for detailed setup instructions.
+See [setup-guide](https://github.com/michaelmofina/todoist-sms/blob/main/setup-guide) for detailed setup instructions.
 
 ## Example Messages
 
@@ -61,8 +61,4 @@ See [setup-guide.md](setup-guide.md) for detailed setup instructions.
 3. Configure Twilio webhook
 4. Text your new number!
 
-See [SETUP_GUIDE_FOR_FRIENDS.md](SETUP_GUIDE_FOR_FRIENDS.md) for step-by-step instructions.
-
-## License
-
-MIT - Feel free to use and modify!
+See [setup-guide](https://github.com/michaelmofina/todoist-sms/blob/main/setup-guide)  for step-by-step instructions.
